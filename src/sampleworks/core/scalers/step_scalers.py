@@ -8,6 +8,8 @@ import torch
 from jaxtyping import Float
 from torch import Tensor
 
+from sampleworks.core.losses.protocol import holding_loss_fit
+
 
 if TYPE_CHECKING:
     from sampleworks.core.samplers.protocol import StepParams
@@ -181,7 +183,8 @@ class ProximalRefinementScaler:
     :math:`\nabla M(\hat{x}_\theta) = \lambda (\hat{x}_\theta - x^*)`. Guidance therefore
     pulls the denoised prediction toward the structure refinement reaches from it. The
     gradient is exact only when LBFGS converges within ``refine_steps``; ensemble members are
-    refined jointly, since the loss may couple them.
+    refined jointly, since the loss may couple them. A loss that fits its own parameters to the
+    coordinates is held at its fit to :math:`\hat{x}_\theta` for the whole refinement.
 
     In noise space, the envelope gradient is backpropagated through the model to the noisy
     input :math:`x_t`, as :class:`NoiseSpaceDPSScaler` does with the loss gradient; the sampler
@@ -259,7 +262,8 @@ class ProximalRefinementScaler:
 
         _raise_value_error_if_atom_count_mismatch(state, context)
 
-        anchor = state.detach()
+        # LBFGS flattens parameters and gradients with view(), which rejects strided tensors.
+        anchor = state.detach().contiguous()
         refined = anchor.clone().requires_grad_(True)
         loss_function, loss_inputs = context.loss_function, context.loss_inputs
 
@@ -282,10 +286,12 @@ class ProximalRefinementScaler:
             objective.backward()
             return objective
 
-        with torch.enable_grad():
-            optimizer.step(closure)
-        with torch.no_grad():
-            envelope = proximal_objective()
+        # The first evaluation is at the anchor, so a loss that fits itself fits there.
+        with holding_loss_fit(loss_function):
+            with torch.enable_grad():
+                optimizer.step(closure)
+            with torch.no_grad():
+                envelope = proximal_objective()
 
         grad = self.proximal_weight * (anchor - refined.detach())
         if self.requires_gradients and x_t is not None:

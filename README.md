@@ -275,16 +275,23 @@ bond_geometry:
   weight: 5.0e-5
 ```
 
-A `weight_schedule` phases a loss in over the guided steps: its weight is off before `start`,
-rises linearly to full at `end`, and stays full after (fractions of the guided steps, 0 at the
-first and 1 at the last; `start == end` switches it on in one step). Adding this to the
-`bond_geometry` entry above turns it on for the last 40% of guided steps only:
+A `weight_schedule` phases a loss in over the trajectory: its weight is off before `start`,
+rises to full at `end`, and stays full after. The bounds are fractions `i / N` of all `N`
+steps, the same unit as `--guidance-start`. The last step is at `(N - 1) / N`.
+`start == end` switches it on in one step. The rise is linear, or along `sin²` with
+`shape: cosine`. Adding this to the `bond_geometry` entry above leaves it off for the first 60%
+of the trajectory and ramps it up over the rest:
 
 ```yaml
   weight_schedule:
     start: 0.6
     end: 1.0
 ```
+
+The sampler also ramps the guidance as a whole, by default along MLIPDiff's cosine ramp. It
+uses the same `i / N` progress as the loss schedules.
+`--step-size` is the guidance move as a fraction of the model's own move at each step (capped
+at 1, before the ramp); only the direction of the loss gradient is used.
 
 The `torchref` loss evaluates TorchRef's own refinement targets on the sampled ensemble,
 each member a TorchRef model combined in a `MixedModel` at fractions 1/N: its scaler

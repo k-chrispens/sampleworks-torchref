@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable, TYPE_CHECKING
 
@@ -325,25 +326,63 @@ def prepare_loss_if_needed(
 
 
 @runtime_checkable
+class FitHoldingLossFunctionProtocol(LossFunctionProtocol, Protocol):
+    """Protocol for loss functions that fit their own parameters to the coordinates.
+
+    Such a loss (a crystallographic target refitting its scale, say) is a different
+    function of the coordinates at every call. An optimizer that evaluates it many times
+    from one starting point needs a fixed function, so it evaluates inside
+    :meth:`holding_fit`.
+    """
+
+    def holding_fit(self) -> AbstractContextManager[None]:
+        """Within the block, fit at the first call and reuse that fit for the later ones."""
+        ...
+
+
+def holding_loss_fit(loss_function: LossFunctionProtocol) -> AbstractContextManager[None]:
+    """Context in which ``loss_function`` is one fixed function of the coordinates.
+
+    Losses that do not implement :class:`FitHoldingLossFunctionProtocol` already are,
+    so callers can apply this unconditionally.
+
+    Parameters
+    ----------
+    loss_function
+        Loss function about to be evaluated repeatedly.
+
+    Returns
+    -------
+    AbstractContextManager
+        The loss's own :meth:`~FitHoldingLossFunctionProtocol.holding_fit`, or a no-op.
+    """
+    # shortcut: a CompositeLoss does not forward this, so a torchref term inside one
+    # refits at every call; forward it there once losses are combined with refinement.
+    if isinstance(loss_function, FitHoldingLossFunctionProtocol):
+        return loss_function.holding_fit()
+    return nullcontext()
+
+
+@runtime_checkable
 class ScheduledLossFunctionProtocol(LossFunctionProtocol, Protocol):
     """Protocol for loss functions whose form depends on how far guidance has progressed.
 
     ``LossFunctionProtocol`` carries no time, so a loss that changes over the
-    run -- a term switched on only for the last guided steps, say -- exposes the
+    run -- a term switched on only for the last steps, say -- exposes the
     loss in force at each point instead. Trajectory scalers call
     :meth:`at_progress` once per guided step and score with what it returns.
     """
 
     def at_progress(self, progress: float) -> LossFunctionProtocol:
-        """Return the loss in force at ``progress`` through the guided steps.
+        """Return the loss in force at ``progress`` through the trajectory.
 
         Must not mutate ``self``: the returned loss is a per-step snapshot.
 
         Parameters
         ----------
         progress
-            Position in the guided steps, 0 at the first and 1 at the last (see
-            :func:`~sampleworks.core.losses.weight_schedule.guidance_progress`).
+            Position in the trajectory, ``i / N`` for step ``i`` of ``N`` (see
+            :func:`~sampleworks.core.losses.weight_schedule.trajectory_progress`).
         """
         ...
 
@@ -359,7 +398,7 @@ def loss_at_progress(loss_function: LossFunctionProtocol, progress: float) -> Lo
     loss_function
         Loss function the run guides with.
     progress
-        Position in the guided steps, 0 at the first and 1 at the last.
+        Position in the trajectory, ``i / N`` for step ``i`` of ``N``.
 
     Returns
     -------
