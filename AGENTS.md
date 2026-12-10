@@ -13,6 +13,7 @@ Code reuse is paramount. Whenever possible, locate high-quality implementations 
 - Keep functions short and single-purpose: a function that needs section comments is typically several functions.
 - Name by role, in full. Model output is `predicted_*` and the input structure is `input_*`; avoid locals like `model`, `names`, `differ`.
 - Define domain jargon on first use (e.g. "microheterogeneity (two residue names at one position)").
+- Write comments and docstrings for a reader who knows structural biology but not this codebase. Describe what the code does in the field's terms (residues, chains, sequence alignment), not in terms the code coins for itself (e.g. "spans", "columns", "registered").
 - Comment any sentinel values (`-1`, past-the-end indices) where they are produced.
 - A helper either always copies or always mutates; it never returns its input on some paths and a copy on others.
 - Don't encode structured data in strings; use tuples or structured arrays. Prefer to return a `NamedTuple` or dataclass rather than a tuple of more than three values.
@@ -162,6 +163,15 @@ model's atom ordering (structure factors, anything with a topology) implements
 scalers call it once the model atom array exists.
 
 The `run_guidance()` function in `utils/guidance_script_utils.py` is the central orchestrator. It wires together the model wrapper, sampler (`AF3EDMSampler`), step scaler (`DataSpaceDPSScaler` or `NoiseSpaceDPSScaler`), trajectory scaler (`PureGuidance` or `FKSteering`), and loss function. When adding a new model or guidance strategy, this is the best reference for how components compose in practice.
+
+### Saving outputs with deposited ids
+
+Structure predictors may renumber residues or add residues that are not modeled in the input. To keep outputs comparable with the PDB entry of the input (the "deposit"), we write them with the chain, residue and entity ids of the deposited mmCIF. The code that matches residues to the deposit and writes the CIF is in `utils/deposit_ids.py`. The steps below are in `utils/guidance_script_utils.py`. Extend these instead of editing ids in a written CIF.
+
+- `_run_guidance` reads the deposit before sampling with `_load_deposit`. It uses `--deposit-cif` if given, and otherwise the RCSB entry of `--protein`.
+- `saving_template()` returns the structure that coordinates are saved into, with its residues already matched to the deposit. If the model has its own atoms, it uses `relabel_model_residues` and `place_in_deposit`. Otherwise it uses the input's atoms and `annotate_deposit_ids`. `save_everything()` only writes.
+- Residues are matched by the author ids recorded in the input file (`auth_asym_id`, `auth_seq_id`) if it has them. If not, we try `chain_id`/`res_id` as author ids, then as label ids, then sequence alignment.
+- If a structure does not fit the deposit, the code raises `DepositMismatchError`. We don't want this to fail saving coordinates after sampling, so those steps log a warning and save without deposited ids. Any other exception there is a bug: it is logged as an error, and the coordinates are still saved. Use `DepositMismatchError`, not `ValueError`, for any new "does not fit" case.
 
 ## Development Environment
 

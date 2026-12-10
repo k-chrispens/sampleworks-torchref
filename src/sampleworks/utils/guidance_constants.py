@@ -65,6 +65,8 @@ class Losses(StrEnum):
     DIFFUSE_BRAGG = "diffuse_bragg"
     BOND_GEOMETRY = "bond_geometry"
     TORCHREF = "torchref"
+    CCD_BOUNDS = "ccd_bounds"
+    MOLPROBITY = "molprobity"
 
 
 class Boltz2Method(StrEnum):
