@@ -13,6 +13,10 @@ This file consolidates tests for:
 Tests are organized from fast (mock-based) to slow (real wrappers).
 """
 
+import math
+from contextlib import contextmanager
+from dataclasses import replace
+
 import pytest
 import torch
 from sampleworks.core.losses.composite import CompositeLoss
@@ -417,6 +421,56 @@ class TestStepScalerMatrix:
 
         assert torch.allclose(proximal_direction, dps_direction, rtol=1e-3, atol=1e-3)
 
+    def test_proximal_refinement_accepts_a_non_contiguous_state(self, device: torch.device):
+        """A strided state gives the same direction as its contiguous copy."""
+        torch.manual_seed(135)
+        state = torch.randn(10, 2, 3, device=device).transpose(0, 1)
+        context = create_step_context_with_loss(0, state, device)
+
+        direction, _ = ProximalRefinementScaler(proximal_weight=1.0).scale(state, context)
+
+        assert not state.is_contiguous()
+        assert torch.allclose(direction, 0.5 * state, rtol=1e-4, atol=1e-4)
+
+    def test_proximal_refinement_holds_a_self_fitting_loss_at_its_anchor_fit(
+        self, device: torch.device
+    ):
+        """A loss that rescales itself to the coordinates is fitted once, at the anchor."""
+
+        class SelfScalingLoss:
+            """``scale * sum(x^2)``, with ``scale`` refitted to ``x`` unless a fit is held."""
+
+            def __init__(self):
+                self.fits: list[Tensor] = []
+                self.holding = self.held = False
+
+            @contextmanager
+            def holding_fit(self):
+                self.holding, self.held = True, False
+                try:
+                    yield
+                finally:
+                    self.holding = self.held = False
+
+            def __call__(self, coordinates, elements, b_factors, occupancies):
+                if not self.held:
+                    self.scale = 1.0 / coordinates.detach().square().mean()
+                    self.fits.append(coordinates.detach().clone())
+                    self.held = self.holding
+                return self.scale * coordinates.square().sum()
+
+        torch.manual_seed(135)
+        state = torch.randn(2, 10, 3, device=device)
+        loss = SelfScalingLoss()
+        context = create_step_context_with_loss(0, state, device).with_loss(
+            loss, create_step_context_with_loss(0, state, device).loss_inputs
+        )
+
+        ProximalRefinementScaler(proximal_weight=1.0).scale(state, context)
+
+        assert len(loss.fits) == 1
+        assert torch.equal(loss.fits[0], state)
+
     def test_proximal_refinement_noise_space_differentiates_wrt_x_t(self, device: torch.device):
         """In noise space the envelope gradient is pulled back through state = 0.9 x_t + 0.1."""
         proximal_weight = 2.0
@@ -768,7 +822,7 @@ class TestTrajectoryScalerMatrixMock:
         device: torch.device,
         mock_structure: dict,
     ):
-        """A term scheduled for the last guided step scores nothing on the steps before it.
+        """A term scheduled for the last step scores nothing on the steps before it.
 
         The model always predicts the same nonzero structure, so the term's value is the
         same at every step and any change in the reported loss comes from the schedule.
@@ -778,7 +832,10 @@ class TestTrajectoryScalerMatrixMock:
         target = torch.linspace(-1.0, 2.0, n_atoms * 3).reshape(1, n_atoms, 3)
         wrapper = MockFlowModelWrapper(num_atoms=n_atoms, device=device, target=target)
         loss_function = CompositeLoss(
-            [MockGradientLossFunction()], [1.0], [WeightSchedule(start=1.0, end=1.0)]
+            # The last step of N sits at progress (N - 1) / N
+            [MockGradientLossFunction()],
+            [1.0],
+            [WeightSchedule(start=(num_steps - 1) / num_steps, end=(num_steps - 1) / num_steps)],
         )
         sampler = AF3EDMSampler(
             EDMSamplerConfig(device=device, augmentation=False, align_to_input=False)
@@ -1169,6 +1226,71 @@ class TestEDMScheduleBehavior:
         for i in range(10):
             context = edm_sampler.get_context_for_step(i, schedule)
             assert context.dt is not None and context.dt < 0, f"dt should be negative at step {i}"
+
+
+class TestGuidanceWeighting:
+    """Guidance moves a ramped fraction of the model's own step along the scaler's direction."""
+
+    num_steps = 200
+
+    @staticmethod
+    def _sampler(device: torch.device, **config) -> AF3EDMSampler:
+        return AF3EDMSampler(
+            EDMSamplerConfig(device=device, augmentation=False, align_to_input=False, **config)
+        )
+
+    def _guidance_shift(
+        self, sampler: AF3EDMSampler, step_index: int, step_size: float, device: torch.device
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Take one noise-free step from the same state with and without guidance.
+
+        Returns the guidance shift (guided - unguided next state), the unguided model step,
+        and the unit guidance direction, each ``[batch, atoms, 3]``.
+        """
+        schedule = sampler.compute_schedule(self.num_steps)
+        context = replace(
+            sampler.get_context_for_step(step_index, schedule),
+            noise_scale=torch.tensor(0.0),
+        )
+        t_hat = float(context.t_effective)
+        unit = torch.randn(2, 30, 3, device=device, dtype=torch.float64)
+        unit = unit - unit.mean(dim=-2, keepdim=True)
+        state = t_hat * unit  # the mock predicts x0_hat = 0, so delta == unit
+        g_hat = torch.randn_like(unit)
+        g_hat = g_hat / torch.linalg.norm(g_hat, dim=(-1, -2), keepdim=True)
+        # Each member's gradient has a different norm, which must not change the shift
+        gradient_norms = torch.tensor([1e-3, 1e3], device=device, dtype=torch.float64)
+        guidance = g_hat * gradient_norms[:, None, None]
+
+        wrapper = MockFlowModelWrapper(num_atoms=30, device=device)
+        features = wrapper.featurize({})
+        scaler = MockStepScaler(guidance_tensor=guidance, step_size=step_size)
+        unguided = sampler.step(state, wrapper, context, features=features).state
+        guided = sampler.step(state, wrapper, context, scaler=scaler, features=features).state
+        return guided - unguided, unguided - state, g_hat
+
+    @pytest.mark.parametrize("step_index", [0, 100, 199])
+    @pytest.mark.parametrize("step_size", [0.2, 10.0], ids=["fraction", "capped"])
+    def test_shift_is_a_ramped_fraction_of_the_model_step(
+        self, device: torch.device, step_index: int, step_size: float
+    ):
+        """Shift is -cos^2(pi/2 * (N-i)/N) * min(step_size, 1) * ||model step|| along g."""
+        shift, model_step, g_hat = self._guidance_shift(
+            self._sampler(device), step_index, step_size, device
+        )
+        ramp = math.cos(0.5 * math.pi * (self.num_steps - step_index) / self.num_steps) ** 2
+        model_step_norm = torch.linalg.norm(model_step, dim=(-1, -2), keepdim=True)
+        expected = -ramp * min(step_size, 1.0) * model_step_norm * g_hat
+        torch.testing.assert_close(
+            shift, expected, rtol=1e-5, atol=1e-9 * model_step_norm.max().item()
+        )
+
+    def test_no_ramp_applies_full_guidance_from_the_first_step(self, device: torch.device):
+        """Without a ramp the first step gets full guidance, where cosine gives none."""
+        sampler = self._sampler(device, guidance_ramp=None)
+        shift, model_step, g_hat = self._guidance_shift(sampler, 0, 0.5, device)
+        model_step_norm = torch.linalg.norm(model_step, dim=(-1, -2), keepdim=True)
+        torch.testing.assert_close(shift, -0.5 * model_step_norm * g_hat, rtol=1e-5, atol=0)
 
 
 class TestOutputShapeConsistency:

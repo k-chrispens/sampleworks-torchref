@@ -12,6 +12,8 @@ every call.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -159,6 +161,7 @@ class TorchRefLoss:
         self.weights = {**DEFAULT_GROUP_WEIGHTS, "geometry": geometry_weight}
         self.state: LossState | None = None
         self.r_work = self.r_free = None
+        self._holding_fit = self._fit_is_held = False
 
     def prepare(self, loss_inputs: LossInputs, *, device: torch.device | str = "cpu") -> None:
         """Build one TorchRef model per member, the mixture, scaler and targets on ``device``.
@@ -272,6 +275,19 @@ class TorchRefLoss:
         state.set_weights({**self.weights, **ramachandran})
         return state
 
+    @contextmanager
+    def holding_fit(self) -> Iterator[None]:
+        """Fit the solvent mask, scale and sigma_A at the block's first call, then reuse them.
+
+        TorchRef refines coordinates this way, against a scale fixed for the whole LBFGS
+        step, so the optimizer sees one function.
+        """
+        self._holding_fit, self._fit_is_held = True, False
+        try:
+            yield
+        finally:
+            self._holding_fit = self._fit_is_held = False
+
     def __call__(
         self,
         coordinates: Float[torch.Tensor, "batch n_atoms 3"],
@@ -282,8 +298,9 @@ class TorchRefLoss:
         """Weighted TorchRef loss (work-set X-ray plus geometry) of the ensemble.
 
         Refits the scaler and resets the sigma_A estimate first, so both follow the
-        coordinates (side effect). ``elements``, ``b_factors`` and ``occupancies`` are
-        fixed at :meth:`prepare` and ignored here.
+        coordinates (side effect), except while a fit is held (see :meth:`holding_fit`).
+        ``elements``, ``b_factors`` and ``occupancies`` are fixed at :meth:`prepare` and
+        ignored here.
 
         Parameters
         ----------
@@ -305,9 +322,11 @@ class TorchRefLoss:
             )
         for member, member_coords in zip(self.members, coordinates, strict=True):
             member.set_coordinates(member_coords)
-        self.scaler.update_solvent()
-        self.scaler.refine_lbfgs(self.reflections.structure_factors(self.mixture))
-        self.xray.maintenance()  # sigma_A is re-estimated at these coordinates
+        if not self._fit_is_held:
+            self.scaler.update_solvent()
+            self.scaler.refine_lbfgs(self.reflections.structure_factors(self.mixture))
+            self.xray.maintenance()  # sigma_A is re-estimated at these coordinates
+            self._fit_is_held = self._holding_fit
         loss = self.state.aggregate()
         self.r_work, self.r_free = self.xray.get_rfactor()
         return loss

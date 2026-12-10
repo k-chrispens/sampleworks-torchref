@@ -69,6 +69,23 @@ def test_strided_coordinates_score_as_contiguous(loss, coords):
     torch.testing.assert_close(loss(strided), loss(coords.contiguous()), rtol=1e-5, atol=1e-3)
 
 
+def test_holding_fit_keeps_the_scale_of_the_first_call(loss, coords):
+    """A held fit ignores later coordinates; outside the block the scale follows them."""
+
+    def scale_parameters() -> torch.Tensor:
+        return torch.cat([p.detach().flatten().clone() for p in loss.scaler.parameters()])
+
+    generator = torch.Generator().manual_seed(0)
+    perturbed = coords + 0.5 * torch.randn(coords.shape, generator=generator).to(coords)
+    with loss.holding_fit():
+        loss(coords)
+        fitted = scale_parameters()
+        loss(perturbed)
+        assert torch.equal(scale_parameters(), fitted)
+    loss(perturbed)
+    assert not torch.equal(scale_parameters(), fitted)
+
+
 def test_identical_members_score_as_one(mtz_path_1vme, protein, device, coords):
     """Two identical members at fraction 1/2 give the X-ray loss of one alone."""
     single = _prepared(mtz_path_1vme, protein, device, geometry_weight=0.0)
